@@ -30,7 +30,7 @@ This is a fork of [AdamWalt/myfitnesspal-mcp-python](https://github.com/AdamWalt
 
 ### Dated diary goals
 
-`mfp_get_diary.daily_goals` and `mfp_get_goals.goals` report the **Your Daily Goal** row for the requested date, including adjustments already applied by MyFitnessPal. Both tools include `daily_remaining` from the **Remaining** row in the same diary. Nutrient keys reflect account units (for example, `calories` or `kilojoules`). A missing remaining row or unavailable nutrient value is returned as JSON `null`. Each call reads the web diary again, so a later call can reflect a new sync.
+`mfp_get_diary.daily_goals` and `mfp_get_goals.goals` report the **Your Daily Goal** row for the requested date, including adjustments already applied by MyFitnessPal. Both tools include `daily_remaining` from the **Remaining** row in the same diary. Nutrient keys reflect account units (for example, `calories` or `kilojoules`). A missing remaining row or unavailable nutrient value is returned as JSON `null`. The diary uses the published **Totals** row for daily consumption. If the row is absent, it sums the available meal entries. Each call reads the web diary again, so a later call can reflect a new sync.
 
 ### Food collections (recent / frequent / my foods)
 
