@@ -713,7 +713,7 @@ class AddFoodToDiaryInput(BaseModel):
     )
     meal: str = Field(
         default="Breakfast",
-        description="Meal name (e.g., 'Breakfast', 'Lunch', 'Dinner', 'Snacks')",
+        description="Name of a configured account meal, including custom meals",
     )
     date: Optional[str] = Field(
         default=None,
@@ -799,7 +799,7 @@ class UpdateFoodEntryInput(BaseModel):
     )
     meal: Optional[str] = Field(
         default=None,
-        description="New meal name (e.g., 'Breakfast', 'Lunch', 'Dinner', 'Snacks').",
+        description="Name of a configured account meal. Omit to retain the current meal.",
     )
     quantity: Optional[float] = Field(
         default=None,
@@ -932,9 +932,54 @@ def get_food_v2(client, mfp_id: str) -> Dict[str, Any]:
 
 
 
+def _diary_meal_choices(document, target_date: date) -> List[Tuple[str, str]]:
+    """Read the account's meal names and their Rails IDs from the dated diary."""
+    import re
+    from urllib.parse import parse_qs, urlsplit
+
+    date_str = target_date.isoformat()
+    if document.xpath("//input[@id='date_selector']/@value") != [date_str]:
+        raise RuntimeError("Could not confirm the requested diary date to select a meal")
+
+    choices = []
+    headers = document.xpath("//tr[contains(concat(' ', normalize-space(@class), ' '), ' meal_header ')]")
+    for header in headers:
+        label = " ".join(header.xpath("string(./td[1])").split())
+        slots = set()
+        for row in header.itersiblings("tr"):
+            if "meal_header" in row.get("class", "").split():
+                break
+            for href in row.xpath(".//a/@href"):
+                url = urlsplit(href)
+                if url.path != "/food/add_to_diary" and not re.fullmatch(r"/user/[^/]+/diary/add", url.path):
+                    continue
+                query = parse_qs(url.query, keep_blank_values=True)
+                ids = query.get("meal", [])
+                if query.get("date", [date_str]) != [date_str] or len(ids) != 1 or not ids[0].isdecimal():
+                    raise RuntimeError("Could not confirm the diary meal link for " + label)
+                slots.add(ids[0])
+        if not label or len(slots) != 1:
+            raise RuntimeError("Could not identify a unique diary meal ID for " + label)
+        choices.append((label, slots.pop()))
+    return choices
+
+
+def _resolve_meal(meal: str, choices: List[Tuple[str, str]]) -> Tuple[str, str]:
+    """Return the account spelling and ID. Prefer an exact name to the Snack alias."""
+    wanted = " ".join(meal.split()).casefold()
+    matches = [choice for choice in choices if choice[0].casefold() == wanted]
+    if not matches and wanted in ("snack", "snacks"):
+        alias = "snacks" if wanted == "snack" else "snack"
+        matches = [choice for choice in choices if choice[0].casefold() == alias]
+    if len(matches) == 1 and sum(slot == matches[0][1] for _, slot in choices) == 1:
+        return matches[0]
+    names = ", ".join(label for label, _ in choices) or "(none available)"
+    raise RuntimeError(f"Could not uniquely match meal {meal!r}. Account meals: {names}")
+
+
 def add_food_to_diary(
     client, mfp_id: str, meal: str, target_date: date, quantity: float = 1.0,
-) -> None:
+) -> str:
     """
     Add a food item to the diary for a specific date and meal.
 
@@ -957,26 +1002,21 @@ def add_food_to_diary(
     Args:
         client: Authenticated myfitnesspal.Client instance
         mfp_id: MyFitnessPal external food ID (from search results)
-        meal: Meal name (Breakfast, Lunch, Dinner, Snacks)
+        meal: Name of a configured meal on the account
         target_date: Date to add the food entry
         quantity: Number of default servings (default 1.0)
     """
     import re
 
-    meal_map = {"breakfast": "0", "lunch": "1", "dinner": "2",
-                "snacks": "3", "snack": "3"}
-    meal_index = meal_map.get(meal.lower(), "0")
-    date_str = target_date.strftime("%Y-%m-%d")
+    date_str = target_date.isoformat()
 
     try:
-        # Step 1: Visit the diary page so Rails session cookies are present.
-        client._get_document_for_url(
-            f"{client.BASE_URL_SECURE}food/diary"
-        )
+        diary = get_diary_document(client, target_date)
+        meal, meal_index = _resolve_meal(meal, _diary_meal_choices(diary, target_date))
 
         # Step 2: Get the add_to_diary page (needed for CSRF + warm form session)
         add_page_url = (
-            f"{client.BASE_URL_SECURE}food/add_to_diary?meal={meal_index}"
+            f"{client.BASE_URL_SECURE}food/add_to_diary?meal={meal_index}&date={date_str}"
         )
         add_page_doc = client._get_document_for_url(add_page_url)
         page_auth = add_page_doc.xpath(
@@ -1092,7 +1132,7 @@ def add_food_to_diary(
                 f"Successfully added food {mfp_id} -> original_id={original_id} "
                 f"to {meal} for {target_date}"
             )
-            return
+            return meal
         if response.status_code in (302, 303) and "/account/login" in loc:
             raise RuntimeError(
                 "Add failed: session not authenticated for write. "
@@ -1542,13 +1582,27 @@ def update_food_entry(
         result = form.xpath(xpath)
         return result[0] if result else default
 
+    options = form.xpath(".//select[@name='food_entry[meal_id]']/option[not(@disabled)]")
+    if meal is None:
+        selected = [opt.get("value") for opt in options if "selected" in opt.attrib]
+        if len(selected) != 1 or not (selected[0] or "").isdecimal():
+            raise RuntimeError("Could not confirm the entry's selected meal")
+        meal_id = selected[0]
+    else:
+        choices = [
+            (" ".join(opt.text_content().split()), opt.get("value"))
+            for opt in options
+            if (opt.get("value") or "").isdecimal() and opt.text_content().strip()
+        ]
+        meal, meal_id = _resolve_meal(meal, choices)
+
     payload = {
         "authenticity_token": val(".//input[@name='authenticity_token']/@value"),
         "food_entry[id]": val(".//input[@name='food_entry[id]']/@value"),
         "food_entry[date]": target_date.strftime("%Y-%m-%d"),
         "food_entry[quantity]": str(quantity if quantity is not None else val(".//input[@name='food_entry[quantity]']/@value")),
         "food_entry[weight_id]": resolve_weight_id(form, weight_id=weight_id, unit=unit),
-        "food_entry[meal_id]": meal_name_to_id(meal) if meal else val(".//select[@name='food_entry[meal_id]']/option[@selected='selected']/@value"),
+        "food_entry[meal_id]": meal_id,
     }
 
     action = parse.urljoin(client.BASE_URL_SECURE, form.attrib["action"])
@@ -1568,6 +1622,8 @@ def update_food_entry(
         current_entry = find_replacement_entry(before_entries, after_entries, original_entry, meal)
     if current_entry is None:
         raise RuntimeError(f"Updated entry {entry_id} could not be confirmed on {target_date}")
+    if meal is not None and " ".join(current_entry["meal"].split()).casefold() != meal.casefold():
+        raise RuntimeError(f"MyFitnessPal accepted the edit but the entry is in {current_entry['meal']!r}. Check your diary before retrying.")
 
     logger.info(
         "Successfully updated food entry %s for %s (current entry id: %s)",
@@ -2425,7 +2481,7 @@ async def mfp_add_food_to_diary(params: AddFoodToDiaryInput) -> str:
     Args:
         params: AddFoodToDiaryInput containing:
             - mfp_id (str): MyFitnessPal food item ID (from mfp_search_food)
-            - meal (str): Meal name - 'Breakfast', 'Lunch', 'Dinner', or 'Snacks' (default: 'Breakfast')
+            - meal (str): Configured account meal name, case-insensitive (default: 'Breakfast')
             - date (str, optional): Date in YYYY-MM-DD format, defaults to today
             - quantity (float): Number of default servings for this food (default: 1.0)
 
@@ -2436,16 +2492,10 @@ async def mfp_add_food_to_diary(params: AddFoodToDiaryInput) -> str:
         client = get_mfp_client()
         target_date = parse_date(params.date)
 
-        # Normalize meal name (capitalize first letter)
-        meal = params.meal.strip().capitalize()
-        if meal.lower() == "snack":
-            meal = "Snacks"
-
-        # Add food to diary
-        add_food_to_diary(
+        meal = add_food_to_diary(
             client=client,
             mfp_id=params.mfp_id,
-            meal=meal,
+            meal=params.meal,
             target_date=target_date,
             quantity=params.quantity,
         )
