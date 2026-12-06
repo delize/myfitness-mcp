@@ -927,8 +927,8 @@ def get_food_v2(client, mfp_id: str) -> Dict[str, Any]:
         )
 
     items = response.json().get("items") or []
-    if not items:
-        raise RuntimeError(f"No food found with ID {mfp_id}")
+    if len(items) != 1 or str(items[0].get("id")) != str(mfp_id):
+        raise RuntimeError(f"Could not confirm a unique food record for ID {mfp_id}")
     return items[0]
 
 
@@ -1766,31 +1766,52 @@ def _positive_number(value: Any) -> bool:
     return _finite_number(value) and value > 0
 
 
-def _serving_mass(serving: Dict[str, Any]) -> Optional[float]:
-    factor = _GRAM_UNITS.get(str(serving.get("unit", "")).strip().casefold())
+def _serving_mass(serving: dict[str, Any]) -> float | None:
+    unit = str(serving.get("unit", "")).strip().casefold()
+    factor = _GRAM_UNITS.get("kg" if unit in ("kilogram", "kilograms") else unit)
     value = serving.get("value")
     return value * factor if factor and _positive_number(value) else None
 
 
-def _nutrition_basis_grams(servings: List[Dict[str, Any]], reported: Any) -> Optional[float]:
-    """Infer the reference mass from serving weights and their nutrition multipliers."""
-    anchors = []
+def _published_serving_mass(serving: dict[str, Any]) -> float | None:
+    weight = serving.get("gram_weight")
+    # Some community records copy the nutrition multiplier into gram_weight,
+    # even for bowls and slices. This cannot independently establish a mass.
+    if _positive_number(weight) and weight != serving.get("nutrition_multiplier") and weight != 1:
+        return weight
+    return None
+
+
+def _nutrition_basis_grams(servings: list[dict[str, Any]], reported: Any) -> float | None:
+    """Infer reference mass from physical units, then from the provider's weights."""
+    measured, published = [], []
     for serving in servings:
-        grams = _serving_mass(serving)
         multiplier = serving.get("nutrition_multiplier")
-        if grams is not None and _positive_number(multiplier):
-            anchors.append(grams / multiplier)
-    if anchors:
-        if all(math.isclose(value, anchors[0], rel_tol=.01) for value in anchors):
-            return anchors[0]
+        if not _positive_number(multiplier):
+            continue
+        mass = _serving_mass(serving)
+        weight = _published_serving_mass(serving)
+        if mass is not None:
+            measured.append(mass / multiplier)
+        elif weight is not None:
+            published.append(weight / multiplier)
+
+    reported = reported if _positive_number(reported) and reported != 1 else None
+    if not measured and reported is not None:
+        return reported
+    anchors = measured or published
+    if not anchors or not all(math.isclose(value, anchors[0], rel_tol=.01) for value in anchors):
         return None
-    # Count-based records may use 1 as a placeholder for the whole portion.
-    return reported if _positive_number(reported) and reported != 1 else None
+    # Keep a consistent published reference to avoid amplifying a rounded
+    # ounce conversion into slightly wrong gram weights for every portion.
+    if reported is not None and all(math.isclose(reported, v, rel_tol=.01) for v in anchors):
+        return reported
+    return anchors[0]
 
 
 def _serving_option(
-    serving: Dict[str, Any], nutrients: Dict[str, Any], calories: Optional[float], basis_grams: Optional[float],
-) -> Dict[str, Any]:
+    serving: dict[str, Any], nutrients: dict[str, Any], calories: float | None, basis_grams: float | None,
+) -> dict[str, Any]:
     multiplier = serving.get("nutrition_multiplier")
 
     def scaled(value):
@@ -1799,12 +1820,19 @@ def _serving_option(
         return None
 
     grams = _serving_mass(serving)
+    if grams is None:
+        estimate = scaled(basis_grams)
+        weight = _published_serving_mass(serving)
+        if weight is not None and (estimate is None or math.isclose(weight, estimate, rel_tol=.01)):
+            grams = weight
+        else:
+            grams = estimate
     return {
         "id": serving.get("id"),
         "value": serving["value"],
         "unit": serving["unit"],
         "nutrition_multiplier": multiplier,
-        "grams": grams if grams is not None else scaled(basis_grams),
+        "grams": grams,
         "calories": scaled(calories),
         "nutrition": {name: scaled(value) for name, value in nutrients.items()},
     }
@@ -1899,7 +1927,7 @@ async def mfp_get_food_details(params: GetFoodDetailsInput) -> str:
         return format_response(data, params.response_format, "Food Item Details")
 
     except Exception as e:
-        return f"Error getting food details: {str(e)}"
+        raise RuntimeError(f"Error getting food details: {e}") from e
 
 
 @mcp.tool(
@@ -2552,7 +2580,7 @@ async def mfp_add_food_to_diary(params: AddFoodToDiaryInput) -> str:
 # units (Serving, bag, cup, ml, ...) have unknown mass and are left to MFP.
 _GRAM_UNITS = {
     "g": 1.0, "gram": 1.0, "grams": 1.0, "gm": 1.0,
-    "mg": 0.001, "kg": 1000.0, "kilogram": 1000.0, "kilograms": 1000.0,
+    "mg": 0.001, "kg": 1000.0,
     "oz": 28.3495, "ounce": 28.3495, "ounces": 28.3495,
     "lb": 453.592, "lbs": 453.592, "pound": 453.592, "pounds": 453.592,
 }
