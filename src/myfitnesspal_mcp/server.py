@@ -34,7 +34,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
-from . import cookie_loader
+from . import cookie_loader, diary_rows
 from .jwt_auth import JWTAuthConfig, JWTAuthMiddleware, JWTVerifier
 from .oauth_provider import SinglePasscodeOAuthProvider
 
@@ -1214,6 +1214,25 @@ def get_diary_document(client, target_date: date):
     return client._get_document_for_url(get_diary_page_url(client, target_date))
 
 
+def published_summary(client, document, target_date):
+    table, headers = diary_rows.dated_meal_headers(document, target_date)
+    rows = table.xpath("./tbody/tr | ./tr | ./tfoot/tr")
+    fields = diary_rows.nutrient_fields(client, headers[0])
+    summary = {}
+    for row in rows:
+        if "total" not in row.classes:
+            continue
+        cells = row.xpath("./td | ./th")
+        if not cells:
+            continue
+        label = " ".join(cells[0].text_content().casefold().split())
+        if label in ("totals", "your daily goal", "remaining"):
+            if label in summary:
+                raise ValueError(f"Ambiguous food diary row: {label}")
+            summary[label] = diary_rows.nutrient_amounts(fields, cells[1:])
+    return headers, summary
+
+
 def extract_authenticity_token(document) -> str:
     """Extract the Rails authenticity token from a diary or edit form."""
     authenticity_token = document.xpath("(//input[@name='authenticity_token']/@value)[1]")
@@ -1386,38 +1405,14 @@ def fetch_legacy_food_collection(
 
 
 def extract_diary_entry_ids(client, target_date: date) -> Dict[str, List[Optional[str]]]:
-    """
-    Extract entry IDs from the diary page, grouped by meal.
-
-    The upstream python-myfitnesspal library parses entry nutrition but discards
-    the stable diary-entry IDs needed for edit/delete operations.
-    """
+    """Return IDs in the same row order as the dated meal entries."""
     document = get_diary_document(client, target_date)
-    entry_ids_by_meal: Dict[str, List[Optional[str]]] = {}
-
-    for meal_header in document.xpath("//tr[@class='meal_header']"):
-        meal_name = "".join(meal_header.xpath("./td[1]//text()")).strip().lower()
-        ids: List[Optional[str]] = []
-        row = meal_header
-        while True:
-            row = row.getnext()
-            if row is None or row.attrib.get("class") is not None:
-                break
-
-            entry_link = row.xpath(".//a[@data-food-entry-id][1]")
-            if entry_link:
-                ids.append(entry_link[0].attrib.get("data-food-entry-id"))
-                continue
-
-            delete_link = row.xpath(".//td[contains(@class, 'delete')]//a/@href")
-            if delete_link:
-                ids.append(delete_link[0].split("/")[-1].split("?")[0])
-            else:
-                ids.append(None)
-
-        entry_ids_by_meal[meal_name] = ids
-
-    return entry_ids_by_meal
+    _, headers = diary_rows.dated_meal_headers(document, target_date)
+    meals, _ = diary_rows.read_meals(client, headers, format_meal_entry)
+    return {
+        name: [entry.get("entry_id") for entry in meal["entries"]]
+        for name, meal in meals.items()
+    }
 
 
 def get_diary_entry_snapshots(client, target_date: date) -> Dict[str, Dict[str, Any]]:
@@ -1637,7 +1632,7 @@ async def mfp_get_diary(params: GetDiaryInput) -> str:
 
     Returns meals (Breakfast, Lunch, Dinner, Snacks) with each food entry's name,
     quantity, and complete nutrition breakdown (calories, protein, carbs, fat, etc.).
-    Also includes daily totals and goals.
+    Also includes totals, the day's adjusted goals and MFP's remaining allowance.
 
     Args:
         params: GetDiaryInput containing:
@@ -1650,57 +1645,24 @@ async def mfp_get_diary(params: GetDiaryInput) -> str:
     try:
         client = get_mfp_client()
         target_date = parse_date(params.date)
-        day = client.get_date(target_date)
-        entry_ids_by_meal = extract_diary_entry_ids(client, target_date)
-
-        # Build response data
+        document = get_diary_document(client, target_date)
+        headers, summary = published_summary(client, document, target_date)
+        meals, summed_totals = diary_rows.read_meals(client, headers, format_meal_entry)
         data = {
             "date": str(target_date),
-            "meals": {},
-            "daily_totals": {},
-            "daily_goals": {},
-            "water": day.water,
-            "notes": day.notes or "",
+            "meals": meals,
+            "daily_totals": summary.get("totals", summed_totals),
+            "daily_goals": summary.get("your daily goal", {}),
+            "daily_remaining": summary.get("remaining"),
+            "water": client._get_water(target_date),
+            "notes": client._get_notes(target_date) or "",
         }
-
-        # Process meals
-        for meal in day.meals:
-            meal_entry_ids = entry_ids_by_meal.get(meal.name.lower(), [])
-            if len(meal_entry_ids) != len(meal.entries):
-                logger.warning(
-                    "Diary entry ID count mismatch for %s on %s: ids=%s entries=%s",
-                    meal.name,
-                    target_date,
-                    len(meal_entry_ids),
-                    len(meal.entries),
-                )
-            meal_data = {
-                "entries": [
-                    format_meal_entry(
-                        entry,
-                        entry_id=meal_entry_ids[idx] if idx < len(meal_entry_ids) else None,
-                    )
-                    for idx, entry in enumerate(meal.entries)
-                ],
-                "totals": format_nutrition_dict(meal.totals),
-            }
-            data["meals"][meal.name] = meal_data
-
-        # Get daily totals and goals
-        totals = {}
-        for entry in day.entries:
-            for key, value in entry.totals.items():
-                val = float(value.magnitude) if hasattr(value, "magnitude") else value
-                totals[key] = totals.get(key, 0) + val
-        data["daily_totals"] = totals
-        data["daily_goals"] = day.goals
-
         return format_response(
             data, params.response_format, f"Food Diary for {target_date}"
         )
 
     except Exception as e:
-        return f"Error retrieving diary: {str(e)}"
+        raise RuntimeError(f"Error retrieving diary: {e}") from e
 
 
 @mcp.tool(
@@ -2152,7 +2114,7 @@ async def mfp_get_goals(params: GetGoalsInput) -> str:
     """
     Get the user's daily nutrition goals (calories, protein, carbs, fat, etc.).
 
-    Returns the configured daily targets for all tracked nutrients.
+    Returns the dated food diary's adjusted goals and remaining allowance in account display units.
 
     Args:
         params: GetGoalsInput containing:
@@ -2165,14 +2127,15 @@ async def mfp_get_goals(params: GetGoalsInput) -> str:
     try:
         client = get_mfp_client()
         target_date = parse_date(params.date)
-        day = client.get_date(target_date)
-
-        data = {"date": str(target_date), "goals": day.goals}
+        document = get_diary_document(client, target_date)
+        _, summary = published_summary(client, document, target_date)
+        data = {"date": str(target_date), "goals": summary.get("your daily goal", {}),
+                "daily_remaining": summary.get("remaining")}
 
         return format_response(data, params.response_format, "Daily Nutrition Goals")
 
     except Exception as e:
-        return f"Error getting goals: {str(e)}"
+        raise RuntimeError(f"Error getting goals: {e}") from e
 
 
 @mcp.tool(

@@ -28,6 +28,10 @@ This is a fork of [AdamWalt/myfitnesspal-mcp-python](https://github.com/AdamWalt
 | `mfp_get_report` | Read | Nutrition report (e.g. Net Calories) over a date range |
 | `mfp_get_steps` | Read | Daily step counts synced from Apple Health / devices |
 
+### Dated diary goals
+
+`mfp_get_diary.daily_goals` and `mfp_get_goals.goals` report the **Your Daily Goal** row for the requested date, including adjustments already applied by MyFitnessPal. Both tools include `daily_remaining` from the **Remaining** row in the same diary. Nutrient keys reflect account units (for example, `calories` or `kilojoules`). A missing remaining row or unavailable nutrient value is returned as JSON `null`. The diary uses the published **Totals** row for daily consumption. If the row is absent, it sums the available meal entries. Each call reads the web diary again, so a later call can reflect a new sync.
+
 ### Food collections (recent / frequent / my foods)
 
 `mfp_get_recent_foods`, `mfp_get_frequent_foods`, and `mfp_get_my_foods` each take an optional `limit` (recent/frequent default 10, my-foods default 100, max 100) and `response_format` (`markdown` or `json`). They intentionally use the **legacy add-to-diary AJAX endpoints** (`/food/load_recent`, `/food/load_most_used`, `/food/load_my_foods`) rather than the newer `/food/mine`, `/meal/mine`, or `/food/new` pages, which can redirect to `/account/logout` even when diary reads and API-token fetches still work.
