@@ -19,6 +19,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sys
 import threading
 from collections import OrderedDict
@@ -1214,6 +1215,45 @@ def get_diary_document(client, target_date: date):
     return client._get_document_for_url(get_diary_page_url(client, target_date))
 
 
+def get_dated_diary_summary(client, target_date: date):
+    """Read MFP's published goal and remaining rows from the requested food diary."""
+    document = get_diary_document(client, target_date)
+    if document.xpath('//input[@id="date_selector"]/@value') != [target_date.isoformat()]:
+        raise ValueError("Could not verify the date of the food diary")
+
+    tables = document.xpath('//tr[@class="meal_header"]/ancestor::table[1]')
+    if len(tables) != 1:
+        raise ValueError("Could not identify the food diary table")
+    fields = client._get_fields(document)[1:]
+    summary = {}
+    for row in tables[0].xpath('./tbody/tr | ./tr'):
+        cells = row.findall("td")
+        if not cells or "total" not in row.classes:
+            continue
+        label = " ".join(cells[0].text_content().lower().split())
+        if label not in ("your daily goal", "remaining"):
+            continue
+        if label in summary:
+            raise ValueError(f"Ambiguous food diary row: {label}")
+        nutrients = {}
+        for index, field in enumerate(fields, start=1):
+            if not field:
+                continue
+            value = ""
+            if index < len(cells):
+                cell = cells[index]
+                macro = cell.find('.//span[@class="macro-value"]')
+                value = (macro if macro is not None else cell).text_content().strip().replace("−", "-")
+            # Blank and N/A cells carry no amount. An explicit zero is meaningful.
+            nutrients[field] = (
+                float(value.replace(",", ""))
+                if re.fullmatch(r"[+-]?(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?", value)
+                else None
+            )
+        summary[label] = nutrients
+    return document, summary.get("your daily goal", {}), summary.get("remaining")
+
+
 def extract_authenticity_token(document) -> str:
     """Extract the Rails authenticity token from a diary or edit form."""
     authenticity_token = document.xpath("(//input[@name='authenticity_token']/@value)[1]")
@@ -1392,7 +1432,10 @@ def extract_diary_entry_ids(client, target_date: date) -> Dict[str, List[Optiona
     The upstream python-myfitnesspal library parses entry nutrition but discards
     the stable diary-entry IDs needed for edit/delete operations.
     """
-    document = get_diary_document(client, target_date)
+    return diary_entry_ids_from_document(get_diary_document(client, target_date))
+
+
+def diary_entry_ids_from_document(document) -> Dict[str, List[Optional[str]]]:
     entry_ids_by_meal: Dict[str, List[Optional[str]]] = {}
 
     for meal_header in document.xpath("//tr[@class='meal_header']"):
@@ -1637,7 +1680,7 @@ async def mfp_get_diary(params: GetDiaryInput) -> str:
 
     Returns meals (Breakfast, Lunch, Dinner, Snacks) with each food entry's name,
     quantity, and complete nutrition breakdown (calories, protein, carbs, fat, etc.).
-    Also includes daily totals and goals.
+    Also includes totals, the day's adjusted goals and MFP's remaining allowance.
 
     Args:
         params: GetDiaryInput containing:
@@ -1650,21 +1693,23 @@ async def mfp_get_diary(params: GetDiaryInput) -> str:
     try:
         client = get_mfp_client()
         target_date = parse_date(params.date)
-        day = client.get_date(target_date)
-        entry_ids_by_meal = extract_diary_entry_ids(client, target_date)
+        document, goals, remaining = get_dated_diary_summary(client, target_date)
+        meals = client._get_meals(document)
+        entry_ids_by_meal = diary_entry_ids_from_document(document)
 
         # Build response data
         data = {
             "date": str(target_date),
             "meals": {},
             "daily_totals": {},
-            "daily_goals": {},
-            "water": day.water,
-            "notes": day.notes or "",
+            "daily_goals": goals,
+            "daily_remaining": remaining,
+            "water": client._get_water(target_date),
+            "notes": client._get_notes(target_date) or "",
         }
 
         # Process meals
-        for meal in day.meals:
+        for meal in meals:
             meal_entry_ids = entry_ids_by_meal.get(meal.name.lower(), [])
             if len(meal_entry_ids) != len(meal.entries):
                 logger.warning(
@@ -1686,14 +1731,13 @@ async def mfp_get_diary(params: GetDiaryInput) -> str:
             }
             data["meals"][meal.name] = meal_data
 
-        # Get daily totals and goals
+        # Sum the same meals used to build the entry list.
         totals = {}
-        for entry in day.entries:
-            for key, value in entry.totals.items():
+        for meal in meals:
+            for key, value in meal.totals.items():
                 val = float(value.magnitude) if hasattr(value, "magnitude") else value
                 totals[key] = totals.get(key, 0) + val
         data["daily_totals"] = totals
-        data["daily_goals"] = day.goals
 
         return format_response(
             data, params.response_format, f"Food Diary for {target_date}"
@@ -2152,7 +2196,7 @@ async def mfp_get_goals(params: GetGoalsInput) -> str:
     """
     Get the user's daily nutrition goals (calories, protein, carbs, fat, etc.).
 
-    Returns the configured daily targets for all tracked nutrients.
+    Returns the dated food diary's adjusted goals and remaining allowance in account display units.
 
     Args:
         params: GetGoalsInput containing:
@@ -2165,9 +2209,8 @@ async def mfp_get_goals(params: GetGoalsInput) -> str:
     try:
         client = get_mfp_client()
         target_date = parse_date(params.date)
-        day = client.get_date(target_date)
-
-        data = {"date": str(target_date), "goals": day.goals}
+        _, goals, remaining = get_dated_diary_summary(client, target_date)
+        data = {"date": str(target_date), "goals": goals, "daily_remaining": remaining}
 
         return format_response(data, params.response_format, "Daily Nutrition Goals")
 
