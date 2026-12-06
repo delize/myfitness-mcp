@@ -23,6 +23,7 @@ import sys
 import threading
 from collections import OrderedDict
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from enum import Enum
 from http.cookiejar import CookieJar
 from typing import Any, Dict, List, Optional, Tuple
@@ -397,6 +398,38 @@ def format_exercise(exercise) -> Dict[str, Any]:
     """
     entries = exercise.get_as_list()
     return {"name": exercise.name, "entries": entries}
+
+
+def exercise_energy_summary(exercises, goals):
+    """Annotate each formatted row; convert the unrounded sum only once."""
+    kj_per_kcal = Decimal("4.184")
+    total_kj = Decimal(0)
+    complete = bool(exercises)
+    observed_units = set()
+    for group in exercises:
+        for entry in group["entries"]:
+            metrics = entry["nutrition_information"]
+            if metrics.get("kilojoules burned") is not None:
+                kj = Decimal(str(metrics["kilojoules burned"]))
+                observed_units.add("kJ")
+            elif metrics.get("calories burned") is not None:
+                kj = Decimal(str(metrics["calories burned"])) * kj_per_kcal
+                observed_units.add("kcal")
+            else:
+                entry.update(energy_kj=None, energy_kcal=None)
+                complete = False
+                continue
+
+            total_kj += kj
+            entry.update(energy_kj=float(kj), energy_kcal=round(float(kj / kj_per_kcal), 3))
+
+    goal_units = {unit for key, unit in (("calories", "kcal"), ("kilojoules", "kJ")) if key in goals}
+    units = goal_units or observed_units
+    return {
+        "total_calories_burned": round(float(total_kj / kj_per_kcal), 3) if complete else None,
+        "total_kilojoules_burned": round(float(total_kj), 3) if complete else None,
+        "account_energy_unit": next(iter(units)) if len(units) == 1 else None,
+    }
 
 
 def ordered_dict_to_dict(od: OrderedDict) -> Dict[str, Any]:
@@ -2107,7 +2140,9 @@ async def mfp_get_exercises(params: GetExercisesInput) -> str:
             - response_format (str): 'markdown' or 'json'
 
     Returns:
-        str: List of exercises with details and calories burned
+        str: Exercise entries with energy_kcal and energy_kj, log totals in both units,
+            and account_energy_unit. total_calories_burned is always in kcal.
+            Missing energy is null; an empty exercise log totals zero.
     """
     try:
         client = get_mfp_client()
@@ -2119,16 +2154,7 @@ async def mfp_get_exercises(params: GetExercisesInput) -> str:
         for exercise in day.exercises:
             data["exercises"].append(format_exercise(exercise))
 
-        # Calculate total calories burned
-        total_burned = 0
-        for ex in data["exercises"]:
-            for entry in ex.get("entries", []):
-                if "nutrition_information" in entry:
-                    total_burned += entry["nutrition_information"].get(
-                        "calories burned", 0
-                    )
-
-        data["total_calories_burned"] = total_burned
+        data.update(exercise_energy_summary(data["exercises"], day.goals))
 
         return format_response(
             data, params.response_format, f"Exercise Log for {target_date}"
