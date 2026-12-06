@@ -10,7 +10,7 @@ This is a fork of [AdamWalt/myfitnesspal-mcp-python](https://github.com/AdamWalt
 |------|------|-------------|
 | `mfp_get_diary` | Read | Food diary (meals, entries, nutrition, totals, goals) for a date |
 | `mfp_search_food` | Read | Search the MyFitnessPal food database |
-| `mfp_get_food_details` | Read | Full nutrition breakdown for a food by MFP ID |
+| `mfp_get_food_details` | Read | Reference nutrition plus `serving_options` with kcal, nutrients and gram weight for each labelled portion. Unknown values are `null`. |
 | `mfp_get_recent_foods` | Read | Recently used foods from the authenticated account |
 | `mfp_get_frequent_foods` | Read | Most-used foods from the authenticated account |
 | `mfp_get_my_foods` | Read | Foods created or saved by the authenticated account |
