@@ -23,7 +23,6 @@ import sys
 import threading
 from collections import OrderedDict
 from datetime import date, datetime, timedelta
-from decimal import Decimal
 from enum import Enum
 from http.cookiejar import CookieJar
 from typing import Any, Dict, List, Optional, Tuple
@@ -38,6 +37,7 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 from . import cookie_loader
 from .jwt_auth import JWTAuthConfig, JWTAuthMiddleware, JWTVerifier
 from .oauth_provider import SinglePasscodeOAuthProvider
+from .exercise_log import read_exercise_log
 
 # Configure logging to stderr (required for stdio transport)
 logging.basicConfig(
@@ -384,52 +384,6 @@ def format_meal_entry(entry, entry_id: Optional[str] = None) -> Dict[str, Any]:
     if entry_id:
         data["entry_id"] = entry_id
     return data
-
-
-def format_exercise(exercise) -> Dict[str, Any]:
-    """
-    Format an exercise object for output.
-
-    Args:
-        exercise: MFP Exercise object
-
-    Returns:
-        dict: Formatted exercise data
-    """
-    entries = exercise.get_as_list()
-    return {"name": exercise.name, "entries": entries}
-
-
-def exercise_energy_summary(exercises, goals):
-    """Annotate each formatted row; convert the unrounded sum only once."""
-    kj_per_kcal = Decimal("4.184")
-    total_kj = Decimal(0)
-    complete = bool(exercises)
-    observed_units = set()
-    for group in exercises:
-        for entry in group["entries"]:
-            metrics = entry["nutrition_information"]
-            if metrics.get("kilojoules burned") is not None:
-                kj = Decimal(str(metrics["kilojoules burned"]))
-                observed_units.add("kJ")
-            elif metrics.get("calories burned") is not None:
-                kj = Decimal(str(metrics["calories burned"])) * kj_per_kcal
-                observed_units.add("kcal")
-            else:
-                entry.update(energy_kj=None, energy_kcal=None)
-                complete = False
-                continue
-
-            total_kj += kj
-            entry.update(energy_kj=float(kj), energy_kcal=round(float(kj / kj_per_kcal), 3))
-
-    goal_units = {unit for key, unit in (("calories", "kcal"), ("kilojoules", "kJ")) if key in goals}
-    units = goal_units or observed_units
-    return {
-        "total_calories_burned": round(float(total_kj / kj_per_kcal), 3) if complete else None,
-        "total_kilojoules_burned": round(float(total_kj), 3) if complete else None,
-        "account_energy_unit": next(iter(units)) if len(units) == 1 else None,
-    }
 
 
 def ordered_dict_to_dict(od: OrderedDict) -> Dict[str, Any]:
@@ -2147,21 +2101,14 @@ async def mfp_get_exercises(params: GetExercisesInput) -> str:
     try:
         client = get_mfp_client()
         target_date = parse_date(params.date)
-        day = client.get_date(target_date)
-
-        data = {"date": str(target_date), "exercises": []}
-
-        for exercise in day.exercises:
-            data["exercises"].append(format_exercise(exercise))
-
-        data.update(exercise_energy_summary(data["exercises"], day.goals))
+        data = await asyncio.to_thread(read_exercise_log, client, target_date)
 
         return format_response(
             data, params.response_format, f"Exercise Log for {target_date}"
         )
 
     except Exception as e:
-        return f"Error getting exercises: {str(e)}"
+        raise RuntimeError(f"Error getting exercises: {e}") from e
 
 
 @mcp.tool(
