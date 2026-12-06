@@ -16,7 +16,6 @@ see cookie_loader.
 """
 
 import asyncio
-import copy
 import json
 import logging
 import os
@@ -37,6 +36,7 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from . import cookie_loader
 from .jwt_auth import JWTAuthConfig, JWTAuthMiddleware, JWTVerifier
+from .goal_updates import WEEKDAYS, update_week
 from .oauth_provider import SinglePasscodeOAuthProvider
 
 # Configure logging to stderr (required for stdio transport)
@@ -614,21 +614,10 @@ class GetGoalsInput(BaseModel):
     )
 
 
-_WEEKDAYS = (
-    "monday",
-    "tuesday",
-    "wednesday",
-    "thursday",
-    "friday",
-    "saturday",
-    "sunday",
-)
-
-
 class SetGoalsInput(BaseModel):
     """Input model for setting nutrition goals."""
 
-    model_config = ConfigDict(str_strip_whitespace=True)
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
     calories: Optional[int] = Field(
         default=None,
@@ -657,7 +646,7 @@ class SetGoalsInput(BaseModel):
         ge=0,
         le=500,
     )
-    day: Optional[str] = Field(
+    day: str | None = Field(
         default=None,
         description=(
             "Weekday to update (e.g. 'monday'), for Premium accounts that set "
@@ -667,14 +656,21 @@ class SetGoalsInput(BaseModel):
         ),
     )
 
+    @field_validator("calories", "protein", "carbohydrates", "fat", mode="before")
+    @classmethod
+    def _numeric_target(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("Nutrition targets must be numeric amounts")  # noqa: TRY004 - Pydantic wraps ValueError
+        return value
+
     @field_validator("day")
     @classmethod
-    def _normalize_day(cls, v: Optional[str]) -> Optional[str]:
+    def _normalize_day(cls, v: str | None) -> str | None:
         if v is None:
             return None
         day = v.strip().lower()
-        if day not in _WEEKDAYS:
-            raise ValueError(f"day must be one of {', '.join(_WEEKDAYS)} (got {v!r})")
+        if day not in WEEKDAYS:
+            raise ValueError(f"day must be one of {', '.join(WEEKDAYS)} (got {v!r})")
         return day
 
 
@@ -2209,152 +2205,15 @@ async def mfp_get_goals(params: GetGoalsInput) -> str:
         return f"Error getting goals: {str(e)}"
 
 
-_GOAL_SERVER_FIELDS = ("valid_to", "default_group_id", "updated_at")
-
-# MyFitnessPal stores energy in the account's unit. The `calories` input is
-# always kcal, so convert when the stored goal is in kilojoules. 1 kcal = 4.184
-# kJ (the factor MyFitnessPal's own web client uses).
-_KJ_PER_KCAL = 4.184
-
-
-def fetch_nutrient_goals(client, on_date: Optional[date] = None) -> Dict[str, Any]:
-    """
-    Fetch the full weekly nutrient-goal version in effect on `on_date` (today by
-    default), as MyFitnessPal's own clients read it: the single goal `item` with
-    its daily_goals, default_goal and metadata.
-
-    Raises:
-        RuntimeError: If the request fails or returns no goal.
-    """
-    day_str = (on_date or date.today()).strftime("%Y-%m-%d")
-    response = client.session.get(
+def set_nutrient_goals(day: str | None, overrides: dict[str, int]) -> None:
+    client = get_mfp_client()
+    update_week(
+        client,
         f"{MFP_API_BASE}/v2/nutrient-goals",
-        params={"date": day_str},
-        headers=_mfp_api_headers(client),
-        timeout=30,
+        _mfp_api_headers(client, json_body=True),
+        day,
+        overrides,
     )
-    if response.status_code != 200:
-        raise RuntimeError(
-            f"Could not fetch nutrient goals for {day_str}: HTTP {response.status_code}"
-        )
-    items = response.json().get("items") or []
-    if not items:
-        raise RuntimeError(f"MyFitnessPal returned no nutrient goal for {day_str}")
-    if len(items) != 1:
-        raise RuntimeError(f"MyFitnessPal returned multiple nutrient goals for {day_str}")
-    return items[0]
-
-
-_GOAL_MACROS = ("carbohydrates", "protein", "fat")
-
-
-def _apply_one_goal(goal: Dict[str, Any], overrides: Dict[str, int]) -> None:
-    """Apply kcal in the stored unit and rescale macro grams on energy-only updates."""
-    if "calories" in overrides:
-        energy = goal.get("energy") or {}
-        goal["energy"] = energy
-        old_value = energy.get("value")
-        value: float = overrides["calories"]
-        unit = energy.get("unit")
-        if unit not in ("calories", "kilojoules"):
-            raise RuntimeError(f"Unrecognized goal energy unit: {unit!r}")
-        if unit == "kilojoules":
-            value = round(value * _KJ_PER_KCAL)
-        energy["value"] = value
-        if old_value and not any(key in overrides for key in _GOAL_MACROS):
-            ratio = value / old_value
-            for key in _GOAL_MACROS:
-                if goal.get(key) is not None:
-                    goal[key] = round(goal[key] * ratio)
-    for key in _GOAL_MACROS:
-        if key in overrides:
-            goal[key] = overrides[key]
-
-
-def build_nutrient_goals_payload(
-    current: Dict[str, Any],
-    *,
-    day: Optional[str],
-    overrides: Dict[str, int],
-    effective_date: date,
-) -> Dict[str, Any]:
-    """Build a weekly replacement, carrying forward user settings on every goal."""
-    item = copy.deepcopy(current)
-    rows = item.get("daily_goals") or []
-    weekdays = [row.get("day_of_week") for row in rows]
-    if not item.get("default_goal") or len(weekdays) != len(_WEEKDAYS) or set(weekdays) != set(_WEEKDAYS):
-        raise RuntimeError("Could not read the default goal and all seven distinct weekdays")
-    for field in _GOAL_SERVER_FIELDS:
-        item.pop(field, None)
-
-    item["valid_from"] = effective_date.isoformat()
-
-    if day is None:
-        _apply_one_goal(item["default_goal"], overrides)
-    for row in rows:
-        row.pop("group_id", None)
-        if day is None or row["day_of_week"] == day:
-            _apply_one_goal(row, overrides)
-
-    return {"item": item}
-
-
-def _goal_value_matches(key: str, wanted: Any, saved: Any) -> bool:
-    if key == "energy" and isinstance(wanted, dict):
-        if not isinstance(saved, dict) or wanted.get("unit") != saved.get("unit"):
-            return False
-        wanted, saved = wanted.get("value"), saved.get("value")
-    if key in ("energy", *_GOAL_MACROS) and isinstance(wanted, (int, float)):
-        return isinstance(saved, (int, float)) and abs(wanted - saved) <= 0.5
-    return wanted == saved
-
-
-def _verify_saved_goals(expected: Dict[str, Any], saved: Dict[str, Any]) -> None:
-    """Check submitted settings on the default and every day after the replacement."""
-    saved_goals = {g.get("day_of_week"): g for g in saved.get("daily_goals", [])}
-    saved_goals[None] = saved.get("default_goal") or {}
-    for goal in [expected["default_goal"], *expected["daily_goals"]]:
-        day = goal.get("day_of_week")
-        actual = saved_goals.get(day, {})
-        for key, value in goal.items():
-            if key not in actual or not _goal_value_matches(key, value, actual[key]):
-                raise RuntimeError(
-                    f"MyFitnessPal accepted the update but the saved {day or 'default'} {key} differs. "
-                    "Check your goals in MyFitnessPal before retrying."
-                )
-
-
-_goal_write_lock = threading.Lock()
-
-
-def set_nutrient_goals(client, *, day: Optional[str], overrides: Dict[str, int]) -> None:
-    # The endpoint replaces the entire week, so serialize writes from this server.
-    with _goal_write_lock:
-        today = date.today()
-        current = fetch_nutrient_goals(client, today)
-        payload = build_nutrient_goals_payload(current, day=day, overrides=overrides, effective_date=today)
-        response = client.session.post(
-            f"{MFP_API_BASE}/v2/nutrient-goals",
-            headers=_mfp_api_headers(client, json_body=True),
-            data=json.dumps(payload),
-            timeout=30,
-        )
-        if response.status_code not in (200, 201, 204):
-            raise RuntimeError(f"Failed to update nutrition goals: HTTP {response.status_code}")
-        try:
-            body = response.json()
-        except ValueError:
-            body = None
-        saved = body.get("item") if isinstance(body, dict) else None
-        if not saved:
-            try:
-                saved = fetch_nutrient_goals(client, today)
-            except Exception as exc:
-                raise RuntimeError(
-                    "MyFitnessPal accepted the update, but the saved goals could not be read. "
-                    "Check your goals in MyFitnessPal before retrying."
-                ) from exc
-        _verify_saved_goals(payload["item"], saved)
 
 
 @mcp.tool(
@@ -2375,32 +2234,30 @@ async def mfp_set_goals(params: SetGoalsInput) -> str:
     default and every day. Energy input is kcal. When only energy is supplied,
     each affected day's macro targets scale in proportion to its energy change.
     Explicit macro values are grams, including zero. Per-meal goals and other
-    settings are carried forward. Weekday-specific targets may require Premium.
+    settings are carried forward. A fresh read verifies the saved week.
+    Weekday-specific targets may require Premium.
     """
     try:
         overrides = params.model_dump(exclude={"day"}, exclude_none=True)
         if not overrides:
-            return "Error: Please provide at least one goal to update (calories, protein, carbohydrates, or fat)"
+            raise ValueError(
+                "Please provide at least one goal to update (calories, protein, carbohydrates, or fat)"
+            )
 
-        await asyncio.to_thread(set_nutrient_goals, get_mfp_client(), day=params.day, overrides=overrides)
+        await asyncio.to_thread(set_nutrient_goals, day=params.day, overrides=overrides)
 
         return json.dumps(
             {
                 "success": True,
                 "message": "Successfully updated nutrition goals",
                 "scope": params.day or "whole_week",
-                "updated_goals": {
-                    "calories": params.calories,
-                    "protein": params.protein,
-                    "carbohydrates": params.carbohydrates,
-                    "fat": params.fat,
-                },
+                "updated_goals": params.model_dump(exclude={"day"}),
             },
             indent=2,
         )
 
     except Exception as e:
-        return f"Error setting goals: {str(e)}"
+        raise RuntimeError(f"Error setting goals: {e}") from e
 
 
 @mcp.tool(

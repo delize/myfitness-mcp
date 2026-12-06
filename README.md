@@ -18,7 +18,7 @@ This is a fork of [AdamWalt/myfitnesspal-mcp-python](https://github.com/AdamWalt
 | `mfp_set_measurement` | Write | Log a body measurement for today |
 | `mfp_get_exercises` | Read | Logged cardio/strength exercises for a date |
 | `mfp_get_goals` | Read | Daily nutrition goals |
-| `mfp_set_goals` | Write | Update a weekday or the whole week, preserving per-meal goals and other settings. Energy input is kcal. An energy-only change scales that day’s macro targets proportionally. |
+| `mfp_set_goals` | Write | Update a weekday or the whole week, preserving per-meal goals and other settings. Energy input is kcal. An energy-only change scales each affected day’s macro targets proportionally. Changes are verified with a fresh read of the saved week. |
 | `mfp_get_water` | Read | Water intake for a date, in ml |
 | `mfp_set_water` | Write | Set the day's water total (`milliliters`, or legacy `cups`) |
 | `mfp_add_food_to_diary` | Write | Add a food entry to a meal |
