@@ -16,7 +16,7 @@ This is a fork of [AdamWalt/myfitnesspal-mcp-python](https://github.com/AdamWalt
 | `mfp_get_my_foods` | Read | Foods created or saved by the authenticated account |
 | `mfp_get_measurements` | Read | Body measurement history (Weight, Body Fat, ...) |
 | `mfp_set_measurement` | Write | Log a body measurement for today |
-| `mfp_get_exercises` | Read | Logged cardio/strength exercises for a date |
+| `mfp_get_exercises` | Read | Logged cardio/strength exercises for a date, with signed energy per entry and totals in kcal and kJ. Missing energy or an incomplete log gives a `null` total. |
 | `mfp_get_goals` | Read | Daily nutrition goals |
 | `mfp_set_goals` | Write | Update daily nutrition goals |
 | `mfp_get_water` | Read | Water intake for a date, in ml |

@@ -37,6 +37,7 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 from . import cookie_loader
 from .jwt_auth import JWTAuthConfig, JWTAuthMiddleware, JWTVerifier
 from .oauth_provider import SinglePasscodeOAuthProvider
+from .exercise_log import read_exercise_log
 
 # Configure logging to stderr (required for stdio transport)
 logging.basicConfig(
@@ -383,20 +384,6 @@ def format_meal_entry(entry, entry_id: Optional[str] = None) -> Dict[str, Any]:
     if entry_id:
         data["entry_id"] = entry_id
     return data
-
-
-def format_exercise(exercise) -> Dict[str, Any]:
-    """
-    Format an exercise object for output.
-
-    Args:
-        exercise: MFP Exercise object
-
-    Returns:
-        dict: Formatted exercise data
-    """
-    entries = exercise.get_as_list()
-    return {"name": exercise.name, "entries": entries}
 
 
 def ordered_dict_to_dict(od: OrderedDict) -> Dict[str, Any]:
@@ -2107,35 +2094,21 @@ async def mfp_get_exercises(params: GetExercisesInput) -> str:
             - response_format (str): 'markdown' or 'json'
 
     Returns:
-        str: List of exercises with details and calories burned
+        str: Exercise entries with energy_kcal and energy_kj, log totals in both units,
+            and account_energy_unit. total_calories_burned is always in kcal.
+            Missing energy is null; an empty exercise log totals zero.
     """
     try:
         client = get_mfp_client()
         target_date = parse_date(params.date)
-        day = client.get_date(target_date)
-
-        data = {"date": str(target_date), "exercises": []}
-
-        for exercise in day.exercises:
-            data["exercises"].append(format_exercise(exercise))
-
-        # Calculate total calories burned
-        total_burned = 0
-        for ex in data["exercises"]:
-            for entry in ex.get("entries", []):
-                if "nutrition_information" in entry:
-                    total_burned += entry["nutrition_information"].get(
-                        "calories burned", 0
-                    )
-
-        data["total_calories_burned"] = total_burned
+        data = await asyncio.to_thread(read_exercise_log, client, target_date)
 
         return format_response(
             data, params.response_format, f"Exercise Log for {target_date}"
         )
 
     except Exception as e:
-        return f"Error getting exercises: {str(e)}"
+        raise RuntimeError(f"Error getting exercises: {e}") from e
 
 
 @mcp.tool(
