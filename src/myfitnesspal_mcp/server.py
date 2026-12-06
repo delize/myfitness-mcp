@@ -18,6 +18,7 @@ see cookie_loader.
 import asyncio
 import json
 import logging
+import math
 import os
 import sys
 import threading
@@ -926,8 +927,8 @@ def get_food_v2(client, mfp_id: str) -> Dict[str, Any]:
         )
 
     items = response.json().get("items") or []
-    if not items:
-        raise RuntimeError(f"No food found with ID {mfp_id}")
+    if len(items) != 1 or str(items[0].get("id")) != str(mfp_id):
+        raise RuntimeError(f"Could not confirm a unique food record for ID {mfp_id}")
     return items[0]
 
 
@@ -1757,6 +1758,86 @@ async def mfp_search_food(params: SearchFoodInput) -> str:
         return f"Error searching foods: {str(e)}"
 
 
+def _finite_number(value: Any) -> bool:
+    return type(value) in (float, int) and math.isfinite(value)
+
+
+def _positive_number(value: Any) -> bool:
+    return _finite_number(value) and value > 0
+
+
+def _serving_mass(serving: dict[str, Any]) -> float | None:
+    unit = str(serving.get("unit", "")).strip().casefold()
+    factor = _GRAM_UNITS.get("kg" if unit in ("kilogram", "kilograms") else unit)
+    value = serving.get("value")
+    return value * factor if factor and _positive_number(value) else None
+
+
+def _published_serving_mass(serving: dict[str, Any]) -> float | None:
+    weight = serving.get("gram_weight")
+    # Some community records copy the nutrition multiplier into gram_weight,
+    # even for bowls and slices. This cannot independently establish a mass.
+    if _positive_number(weight) and weight != serving.get("nutrition_multiplier") and weight != 1:
+        return weight
+    return None
+
+
+def _nutrition_basis_grams(servings: list[dict[str, Any]], reported: Any) -> float | None:
+    """Infer reference mass from physical units, then from the provider's weights."""
+    measured, published = [], []
+    for serving in servings:
+        multiplier = serving.get("nutrition_multiplier")
+        if not _positive_number(multiplier):
+            continue
+        mass = _serving_mass(serving)
+        weight = _published_serving_mass(serving)
+        if mass is not None:
+            measured.append(mass / multiplier)
+        elif weight is not None:
+            published.append(weight / multiplier)
+
+    reported = reported if _positive_number(reported) and reported != 1 else None
+    if not measured and reported is not None:
+        return reported
+    anchors = measured or published
+    if not anchors or not all(math.isclose(value, anchors[0], rel_tol=.01) for value in anchors):
+        return None
+    # Keep a consistent published reference to avoid amplifying a rounded
+    # ounce conversion into slightly wrong gram weights for every portion.
+    if reported is not None and all(math.isclose(reported, v, rel_tol=.01) for v in anchors):
+        return reported
+    return anchors[0]
+
+
+def _serving_option(
+    serving: dict[str, Any], nutrients: dict[str, Any], calories: float | None, basis_grams: float | None,
+) -> dict[str, Any]:
+    multiplier = serving.get("nutrition_multiplier")
+
+    def scaled(value):
+        if _positive_number(multiplier) and _finite_number(value):
+            return round(value * multiplier, 6)
+        return None
+
+    grams = _serving_mass(serving)
+    if grams is None:
+        estimate = scaled(basis_grams)
+        weight = _published_serving_mass(serving)
+        if weight is not None and (estimate is None or math.isclose(weight, estimate, rel_tol=.01)):
+            grams = weight
+        else:
+            grams = estimate
+    return {
+        "id": serving.get("id"),
+        "value": serving["value"],
+        "unit": serving["unit"],
+        "nutrition_multiplier": multiplier,
+        "grams": grams,
+        "calories": scaled(calories),
+        "nutrition": {name: scaled(value) for name, value in nutrients.items()},
+    }
+
+
 @mcp.tool(
     name="mfp_get_food_details",
     annotations={
@@ -1772,7 +1853,8 @@ async def mfp_get_food_details(params: GetFoodDetailsInput) -> str:
     Get detailed nutritional information for a specific food item by its MFP ID.
 
     Returns complete nutrition breakdown including calories, macros (protein, carbs, fat),
-    fiber, sugar, sodium, cholesterol, vitamins, minerals, and available serving sizes.
+    fiber, sugar, sodium, cholesterol, vitamins, minerals, and serving options with
+    scaled nutrients and gram weights when available.
 
     Args:
         params: GetFoodDetailsInput containing:
@@ -1789,15 +1871,25 @@ async def mfp_get_food_details(params: GetFoodDetailsInput) -> str:
         food = get_food_v2(client, params.mfp_id)
         nutrition = food.get("nutritional_contents", {}) or {}
         energy = nutrition.get("energy") or {}
+        calories = energy.get("value")
+        energy_unit = str(energy.get("unit", "")).casefold()
+        if not _finite_number(calories):
+            calories = None
+        elif energy_unit in ("kilojoules", "kj"):
+            calories /= 4.184
+        elif energy_unit not in ("calories", "kcal"):
+            calories = None
+        servings = food.get("serving_sizes") or []
+        basis = _nutrition_basis_grams(servings, nutrition.get("grams"))
 
         data = {
             "mfp_id": params.mfp_id,
             "description": food.get("description", "N/A"),
             "brand_name": food.get("brand_name") or None,
             "verified": food.get("verified", False),
-            "calories": energy.get("value"),
+            "calories": calories,
             # nutrition values below are per this many grams of the food
-            "nutrition_basis_grams": nutrition.get("grams"),
+            "nutrition_basis_grams": basis,
             "nutrition": {
                 "protein": nutrition.get("protein"),
                 "carbohydrates": nutrition.get("carbohydrates"),
@@ -1817,14 +1909,25 @@ async def mfp_get_food_details(params: GetFoodDetailsInput) -> str:
                 "iron": nutrition.get("iron"),
             },
             "servings": [
-                f"{s['value']} {s['unit']}" for s in food.get("serving_sizes", [])
+                f"{s['value']} {s['unit']}" for s in servings
             ],
         }
 
+        options = [_serving_option(s, data["nutrition"], calories, basis) for s in servings]
+        if params.response_format == ResponseFormat.MARKDOWN:
+            lines = [format_response(data, params.response_format, "Food Item Details"), "### Nutrition per serving"]
+            for label, option in zip(data["servings"], options):
+                amounts = [f"{option['calories']:g} kcal"] if option["calories"] is not None else []
+                if option["grams"] is not None:
+                    amounts.append(f"{option['grams']:g} g")
+                amounts.extend(f"{key} {v:g}" for key, v in option["nutrition"].items() if v is not None)
+                lines.append(f"- **{label}** — {', '.join(amounts) or 'unavailable'}")
+            return "\n".join(lines)
+        data["serving_options"] = options
         return format_response(data, params.response_format, "Food Item Details")
 
     except Exception as e:
-        return f"Error getting food details: {str(e)}"
+        raise RuntimeError(f"Error getting food details: {e}") from e
 
 
 @mcp.tool(
