@@ -34,7 +34,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
-from . import cookie_loader
+from . import cookie_loader, diary_rows
 from .jwt_auth import JWTAuthConfig, JWTAuthMiddleware, JWTVerifier
 from .oauth_provider import SinglePasscodeOAuthProvider
 
@@ -785,7 +785,7 @@ class CreateFoodInput(BaseModel):
 class UpdateFoodEntryInput(BaseModel):
     """Input model for updating an existing diary entry."""
 
-    model_config = ConfigDict(str_strip_whitespace=True)
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
     entry_id: str = Field(
         ...,
@@ -932,23 +932,23 @@ def get_food_v2(client, mfp_id: str) -> Dict[str, Any]:
 
 
 
-def _diary_meal_choices(document, target_date: date) -> List[Tuple[str, str]]:
-    """Read the account's meal names and their Rails IDs from the dated diary."""
+def _diary_meals(document, target_date: date):
+    """Return configured meal choices and the diary entry IDs currently in each."""
     import re
     from urllib.parse import parse_qs, urlsplit
 
     date_str = target_date.isoformat()
-    if document.xpath("//input[@id='date_selector']/@value") != [date_str]:
-        raise RuntimeError("Could not confirm the requested diary date to select a meal")
-
-    choices = []
-    headers = document.xpath("//tr[contains(concat(' ', normalize-space(@class), ' '), ' meal_header ')]")
+    _, headers = diary_rows.dated_meal_headers(document, target_date)
+    choices, entries = [], {}
     for header in headers:
-        label = " ".join(header.xpath("string(./td[1])").split())
-        slots = set()
+        label = " ".join(header[0].text_content().split())
+        slots, entry_ids = set(), set()
         for row in header.itersiblings("tr"):
             if "meal_header" in row.get("class", "").split():
                 break
+            entry_id = diary_rows.diary_row_id(row)
+            if entry_id:
+                entry_ids.add(entry_id)
             for href in row.xpath(".//a/@href"):
                 url = urlsplit(href)
                 if url.path != "/food/add_to_diary" and not re.fullmatch(r"/user/[^/]+/diary/add", url.path):
@@ -960,11 +960,15 @@ def _diary_meal_choices(document, target_date: date) -> List[Tuple[str, str]]:
                 slots.add(ids[0])
         if not label or len(slots) != 1:
             raise RuntimeError("Could not identify a unique diary meal ID for " + label)
-        choices.append((label, slots.pop()))
-    return choices
+        slot = slots.pop()
+        if slot in entries:
+            raise RuntimeError("More than one diary meal has the same ID")
+        choices.append((label, slot))
+        entries[slot] = entry_ids
+    return choices, entries
 
 
-def _resolve_meal(meal: str, choices: List[Tuple[str, str]]) -> Tuple[str, str]:
+def _resolve_meal(meal: str, choices: list[tuple[str, str]]) -> tuple[str, str]:
     """Return the account spelling and ID. Prefer an exact name to the Snack alias."""
     wanted = " ".join(meal.split()).casefold()
     matches = [choice for choice in choices if choice[0].casefold() == wanted]
@@ -1006,13 +1010,16 @@ def add_food_to_diary(
         target_date: Date to add the food entry
         quantity: Number of default servings (default 1.0)
     """
-    import re
+    import lxml.html
+    from requests import RequestException
 
     date_str = target_date.isoformat()
 
     try:
         diary = get_diary_document(client, target_date)
-        meal, meal_index = _resolve_meal(meal, _diary_meal_choices(diary, target_date))
+        choices, original_entries = _diary_meals(diary, target_date)
+        meal, meal_index = _resolve_meal(meal, choices)
+        before_ids = set().union(*original_entries.values())
 
         # Step 2: Get the add_to_diary page (needed for CSRF + warm form session)
         add_page_url = (
@@ -1054,54 +1061,21 @@ def add_food_to_diary(
             "search": search_query,
             "date": date_str,
             "page": "1",
-        })
-        search_html = search_resp.text
-
-        # Find the link whose data-external-id matches mfp_id exactly.
-        # We deliberately do NOT fall back to "first result" if the exact
-        # match isn't there -- silently adding the wrong food to a diary
-        # is a far worse failure mode than raising. The caller can use
-        # mfp_search_food to pick a more specific id and retry.
-        link_match = re.search(
-            r'<a[^>]+class="search"[^>]+data-external-id="' + re.escape(str(mfp_id)) + r'"[^>]+data-original-id="(\d+)"[^>]+data-weight-ids="([^"]+)"',
-            search_html,
+        }, timeout=30)
+        search_resp.raise_for_status()
+        results = lxml.html.fromstring(search_resp.text)
+        links = results.xpath(
+            "//a[contains(concat(' ', normalize-space(@class), ' '), ' search ') and @data-external-id=$food]",
+            food=str(mfp_id),
         )
-        if not link_match:
-            # See if ANY results came back, to give the caller a hint about
-            # whether the issue is "wrong id" vs "search returned nothing".
-            has_any_results = bool(re.search(
-                r'<a[^>]+class="search"[^>]+data-external-id=',
-                search_html,
-            ))
-            if has_any_results:
-                raise RuntimeError(
-                    f"Food {mfp_id} (search query '{search_query}') was not "
-                    "in the first page of search results. The mfp_id may be "
-                    "stale or the food may be hard to surface from its name. "
-                    "Try mfp_search_food with a more specific query, pick a "
-                    "result whose mfp_id appears in the returned list, then "
-                    "retry mfp_add_food_to_diary with that id."
-                )
-            raise RuntimeError(
-                f"No search results returned for food {mfp_id} "
-                f"(query '{search_query}'). Try mfp_search_food directly "
-                "to find a valid id, then retry."
-            )
-        original_id = link_match.group(1)
-        weight_ids = link_match.group(2).split(",")
-
-        # CSRF tokens from the search results page
-        page_csrf_match = re.search(
-            r'<meta[^>]+name=["\']csrf-token["\'][^>]+content=["\']([^"\']+)["\']',
-            search_html,
-        )
-        page_csrf = page_csrf_match.group(1) if page_csrf_match else None
-
-        results_auth_matches = re.findall(
-            r'authenticity_token["\'][^>]*value=["\']([^"\']+)["\']',
-            search_html,
-        )
-        results_auth = results_auth_matches[0] if results_auth_matches else page_auth
+        if len(links) != 1:
+            raise RuntimeError(f"Food {mfp_id} could not be uniquely identified in the search results")
+        original_id = links[0].get("data-original-id", "")
+        weight_id = links[0].get("data-weight-ids", "").split(",")[0].strip()
+        if not original_id.isdecimal() or not weight_id.isdecimal():
+            raise RuntimeError("The selected food did not have a valid food and serving ID")
+        page_csrf = results.xpath("string(//meta[@name='csrf-token']/@content)")
+        results_auth = results.xpath("string(//input[@name='authenticity_token']/@value)") or page_auth
 
         # Step 4: POST /food/add with the modern field names
         add_url = f"{client.BASE_URL_SECURE}food/add"
@@ -1110,7 +1084,7 @@ def add_food_to_diary(
             "food_entry[food_id]": original_id,
             "food_entry[date]": date_str,
             "food_entry[quantity]": str(quantity),
-            "food_entry[weight_id]": weight_ids[0],
+            "food_entry[weight_id]": weight_id,
             "food_entry[meal_id]": meal_index,
         }
         headers = {
@@ -1120,27 +1094,29 @@ def add_food_to_diary(
         if page_csrf:
             headers["X-CSRF-Token"] = page_csrf
 
-        response = client.session.post(
-            add_url, data=payload, headers=headers, allow_redirects=False
-        )
+        try:
+            response = client.session.post(
+                add_url, data=payload, headers=headers, allow_redirects=False, timeout=30
+            )
+        except RequestException as exc:
+            raise RuntimeError("The add outcome is unknown. Check your diary before retrying.") from exc
+        if response.status_code not in (200, 201, 204, 302, 303):
+            raise RuntimeError(f"Add returned HTTP {response.status_code}. Check your diary before retrying.")
 
-        # Success = 302 redirect to /food/diary/* . Failure = 200 with form,
-        # or 302 to /account/login, or 4xx.
-        loc = response.headers.get("Location", "")
-        if response.status_code in (302, 303) and "/food/diary" in loc:
-            logger.info(
-                f"Successfully added food {mfp_id} -> original_id={original_id} "
-                f"to {meal} for {target_date}"
-            )
-            return meal
-        if response.status_code in (302, 303) and "/account/login" in loc:
-            raise RuntimeError(
-                "Add failed: session not authenticated for write. "
-                "Refresh the session cookie."
-            )
-        raise RuntimeError(
-            f"Add failed: HTTP {response.status_code} -> {loc or '(no redirect)'}"
-        )
+        # A redirect alone does not establish which meal received the food.
+        # Confirm a newly created entry and its stored form values without replaying the POST.
+        try:
+            choices, entries = _diary_meals(get_diary_document(client, target_date), target_date)
+            _, saved_slot = _resolve_meal(meal, choices)
+            new_ids = entries[saved_slot] - before_ids
+            if saved_slot != meal_index or len(new_ids) != 1:
+                raise ValueError("Could not identify a unique new entry in the requested meal")
+            new_id = new_ids.pop()
+            _, form = get_edit_entry_form(client, new_id)
+            _confirm_entry_fields(form, new_id, meal_index, weight_id, quantity)
+        except Exception as exc:
+            raise RuntimeError("Could not confirm the added food in the requested meal. Check your diary before retrying.") from exc
+        return meal
 
     except RuntimeError:
         raise
@@ -1426,56 +1402,29 @@ def fetch_legacy_food_collection(
 
 
 def extract_diary_entry_ids(client, target_date: date) -> Dict[str, List[Optional[str]]]:
-    """
-    Extract entry IDs from the diary page, grouped by meal.
-
-    The upstream python-myfitnesspal library parses entry nutrition but discards
-    the stable diary-entry IDs needed for edit/delete operations.
-    """
+    """Return IDs in the same row order as the dated meal entries."""
     document = get_diary_document(client, target_date)
-    entry_ids_by_meal: Dict[str, List[Optional[str]]] = {}
-
-    for meal_header in document.xpath("//tr[@class='meal_header']"):
-        meal_name = "".join(meal_header.xpath("./td[1]//text()")).strip().lower()
-        ids: List[Optional[str]] = []
-        row = meal_header
-        while True:
-            row = row.getnext()
-            if row is None or row.attrib.get("class") is not None:
-                break
-
-            entry_link = row.xpath(".//a[@data-food-entry-id][1]")
-            if entry_link:
-                ids.append(entry_link[0].attrib.get("data-food-entry-id"))
-                continue
-
-            delete_link = row.xpath(".//td[contains(@class, 'delete')]//a/@href")
-            if delete_link:
-                ids.append(delete_link[0].split("/")[-1].split("?")[0])
-            else:
-                ids.append(None)
-
-        entry_ids_by_meal[meal_name] = ids
-
-    return entry_ids_by_meal
+    _, headers = diary_rows.dated_meal_headers(document, target_date)
+    meals, _ = diary_rows.read_meals(client, headers, format_meal_entry)
+    return {
+        name: [entry.get("entry_id") for entry in meal["entries"]]
+        for name, meal in meals.items()
+    }
 
 
 def get_diary_entry_snapshots(client, target_date: date) -> Dict[str, Dict[str, Any]]:
     """Return diary entries keyed by stable entry ID for a given date."""
-    day = client.get_date(target_date)
-    entry_ids_by_meal = extract_diary_entry_ids(client, target_date)
-    snapshots: Dict[str, Dict[str, Any]] = {}
-
-    for meal in day.meals:
-        meal_entry_ids = entry_ids_by_meal.get(meal.name.lower(), [])
-        for idx, entry in enumerate(meal.entries):
-            entry_id = meal_entry_ids[idx] if idx < len(meal_entry_ids) else None
-            if not entry_id:
-                continue
-            snapshot = format_meal_entry(entry, entry_id=entry_id)
-            snapshot["meal"] = meal.name
-            snapshots[entry_id] = snapshot
-
+    document = get_diary_document(client, target_date)
+    _, headers = diary_rows.dated_meal_headers(document, target_date)
+    meals, _ = diary_rows.read_meals(client, headers, format_meal_entry)
+    snapshots = {}
+    for meal_name, meal in meals.items():
+        for entry in meal["entries"]:
+            entry_id = entry.get("entry_id")
+            if entry_id:
+                if entry_id in snapshots:
+                    raise RuntimeError("Diary entry ID appears in multiple rows")
+                snapshots[entry_id] = {**entry, "meal": meal_name}
     return snapshots
 
 
@@ -1485,33 +1434,29 @@ def get_edit_entry_form(client, entry_id: str):
     import lxml.html
 
     edit_url = parse.urljoin(client.BASE_URL_SECURE, f"food/edit_entry/{entry_id}")
-    response = client.session.get(edit_url)
+    response = client.session.get(edit_url, timeout=30)
     response.raise_for_status()
     document = lxml.html.document_fromstring(response.text)
     forms = document.xpath("//form[@id='edit_entry_form']")
-    if not forms:
-        raise RuntimeError(f"Could not load edit form for entry {entry_id}")
+    if len(forms) != 1:
+        raise RuntimeError(f"Could not identify a unique edit form for entry {entry_id}")
     return edit_url, forms[0]
 
 
 def resolve_weight_id(form, weight_id: Optional[str], unit: Optional[str]) -> str:
     """Resolve the serving-size option to submit back to MyFitnessPal."""
-    selected = form.xpath(".//select[@name='food_entry[weight_id]']/option[@selected='selected']/@value")
+    if not weight_id and not unit:
+        return _form_value(form, "weight_id")
+    options = form.xpath(".//select[@name='food_entry[weight_id]' and not(@disabled)]"
+                         "//option[not(@disabled) and not(ancestor::optgroup[@disabled])]")
     if weight_id:
-        return weight_id
-    if unit:
-        wanted = " ".join(unit.split()).lower()
-        for option in form.xpath(".//select[@name='food_entry[weight_id]']/option"):
-            label = " ".join("".join(option.itertext()).split()).lower()
-            if label == wanted:
-                return option.attrib["value"]
-        raise RuntimeError(f"Serving size '{unit}' was not available for this entry")
-    if selected:
-        return selected[0]
-    first_option = form.xpath(".//select[@name='food_entry[weight_id]']/option[1]/@value")
-    if not first_option:
-        raise RuntimeError("Could not determine a serving size for this entry")
-    return first_option[0]
+        matches = [opt for opt in options if opt.get("value") == weight_id]
+    else:
+        wanted = " ".join(unit.split()).casefold()
+        matches = [opt for opt in options if " ".join(opt.text_content().split()).casefold() == wanted]
+    if len(matches) != 1 or not matches[0].get("value"):
+        raise RuntimeError("Could not identify a unique serving size on this entry")
+    return matches[0].get("value")
 
 
 def find_replacement_entry(
@@ -1520,43 +1465,40 @@ def find_replacement_entry(
     original_entry: Dict[str, Any],
     requested_meal: Optional[str],
 ) -> Optional[Dict[str, Any]]:
-    """Find the most likely replacement entry when MyFitnessPal rewrites the entry ID."""
-    new_entries = [
-        entry for entry_id, entry in after_entries.items() if entry_id not in before_entries
+    """Only a unique new row with the same food and exact destination can be a replacement."""
+    meal = (requested_meal or original_entry["meal"]).casefold()
+    name = original_entry.get("short_name") or original_entry["name"]
+    matches = [
+        entry for entry_id, entry in after_entries.items()
+        if entry_id not in before_entries and entry["meal"].casefold() == meal
+        and (entry.get("short_name") or entry["name"]) == name
     ]
-    if not new_entries:
-        return None
+    return matches[0] if len(matches) == 1 else None
 
-    target_meal = normalize_meal_name(requested_meal or original_entry["meal"])
-    meal_matches = [
-        entry for entry in new_entries if normalize_meal_name(entry["meal"]) == target_meal
-    ]
-    if len(meal_matches) == 1:
-        return meal_matches[0]
 
-    original_short_name = original_entry.get("short_name")
-    if original_short_name:
-        short_name_matches = [
-            entry
-            for entry in meal_matches or new_entries
-            if entry.get("short_name") == original_short_name
-        ]
-        if len(short_name_matches) == 1:
-            return short_name_matches[0]
+def _form_value(form, field: str) -> str:
+    """Read one successful input or single-select control, using the HTML default selection."""
+    name = f"food_entry[{field}]"
+    values = form.xpath(".//input[@name=$name and not(@disabled)]/@value", name=name)
+    for select in form.xpath(".//select[@name=$name and not(@disabled)]", name=name):
+        options = select.xpath(".//option[not(@disabled) and not(ancestor::optgroup[@disabled])]")
+        selected = [option for option in options if "selected" in option.attrib] or options[:1]
+        values.extend(option.get("value") for option in selected)
+    if len(values) != 1 or not values[0]:
+        raise ValueError(f"Could not verify the entry's {field}")
+    return values[0]
 
-    original_name = original_entry["name"]
-    name_matches = [
-        entry
-        for entry in meal_matches or new_entries
-        if original_name in entry["name"] or entry["name"] in original_name
-    ]
-    if len(name_matches) == 1:
-        return name_matches[0]
 
-    if len(new_entries) == 1:
-        return new_entries[0]
+def _confirm_entry_fields(form, entry_id, meal_id, weight_id, quantity):
+    from decimal import Decimal
 
-    return None
+    # Even historical edit forms can default their hidden date to today.
+    # The verified dated diary establishes membership; the form confirms the saved values.
+    expected = {"id": entry_id, "meal_id": meal_id, "weight_id": weight_id}
+    if any(_form_value(form, key) != value for key, value in expected.items()):
+        raise ValueError("Stored diary entry does not match the submitted form")
+    if Decimal(_form_value(form, "quantity")) != Decimal(str(quantity)):
+        raise ValueError("Stored diary quantity differs from the submitted quantity")
 
 
 def update_food_entry(
@@ -1570,6 +1512,7 @@ def update_food_entry(
 ) -> Dict[str, Any]:
     """Update an existing diary entry and return the confirmed resulting entry."""
     from urllib import parse
+    from requests import RequestException
 
     before_entries = get_diary_entry_snapshots(client, target_date)
     original_entry = before_entries.get(entry_id)
@@ -1578,17 +1521,14 @@ def update_food_entry(
 
     edit_url, form = get_edit_entry_form(client, entry_id)
 
-    def val(xpath: str, default: str = "") -> str:
-        result = form.xpath(xpath)
-        return result[0] if result else default
-
-    options = form.xpath(".//select[@name='food_entry[meal_id]']/option[not(@disabled)]")
+    if _form_value(form, "id") != entry_id:
+        raise RuntimeError("The edit form does not match the requested entry")
     if meal is None:
-        selected = [opt.get("value") for opt in options if "selected" in opt.attrib]
-        if len(selected) != 1 or not (selected[0] or "").isdecimal():
-            raise RuntimeError("Could not confirm the entry's selected meal")
-        meal_id = selected[0]
+        meal_id = _form_value(form, "meal_id")
+        meal = original_entry["meal"]
     else:
+        options = form.xpath(".//select[@name='food_entry[meal_id]' and not(@disabled)]"
+                             "//option[not(@disabled) and not(ancestor::optgroup[@disabled])]")
         choices = [
             (" ".join(opt.text_content().split()), opt.get("value"))
             for opt in options
@@ -1597,33 +1537,42 @@ def update_food_entry(
         meal, meal_id = _resolve_meal(meal, choices)
 
     payload = {
-        "authenticity_token": val(".//input[@name='authenticity_token']/@value"),
-        "food_entry[id]": val(".//input[@name='food_entry[id]']/@value"),
+        "authenticity_token": extract_authenticity_token(form),
+        "food_entry[id]": entry_id,
         "food_entry[date]": target_date.strftime("%Y-%m-%d"),
-        "food_entry[quantity]": str(quantity if quantity is not None else val(".//input[@name='food_entry[quantity]']/@value")),
+        "food_entry[quantity]": str(quantity) if quantity is not None else _form_value(form, "quantity"),
         "food_entry[weight_id]": resolve_weight_id(form, weight_id=weight_id, unit=unit),
         "food_entry[meal_id]": meal_id,
     }
 
     action = parse.urljoin(client.BASE_URL_SECURE, form.attrib["action"])
-    response = client.session.post(
-        action,
-        data=payload,
-        headers={"Referer": edit_url, "Content-Type": "application/x-www-form-urlencoded"},
-        allow_redirects=False,
-    )
-    response.raise_for_status()
+    base = parse.urlsplit(client.BASE_URL_SECURE)
+    destination = parse.urlsplit(action)
+    if (base.scheme, base.netloc) != (destination.scheme, destination.netloc):
+        raise RuntimeError("Could not verify the destination of the edit form")
+    try:
+        response = client.session.post(
+            action, data=payload, headers={"Referer": edit_url, "Content-Type": "application/x-www-form-urlencoded"},
+            allow_redirects=False, timeout=30,
+        )
+    except RequestException as exc:
+        raise RuntimeError("The edit outcome is unknown. Check your diary before retrying.") from exc
     if response.status_code not in (200, 204, 302, 303):
-        raise RuntimeError(f"Failed to update food entry: HTTP {response.status_code}")
+        raise RuntimeError(f"Edit returned HTTP {response.status_code}. Check your diary before retrying.")
 
-    after_entries = get_diary_entry_snapshots(client, target_date)
-    current_entry = after_entries.get(entry_id)
-    if current_entry is None:
-        current_entry = find_replacement_entry(before_entries, after_entries, original_entry, meal)
-    if current_entry is None:
-        raise RuntimeError(f"Updated entry {entry_id} could not be confirmed on {target_date}")
-    if meal is not None and " ".join(current_entry["meal"].split()).casefold() != meal.casefold():
-        raise RuntimeError(f"MyFitnessPal accepted the edit but the entry is in {current_entry['meal']!r}. Check your diary before retrying.")
+    try:
+        after_entries = get_diary_entry_snapshots(client, target_date)
+        current_entry = after_entries.get(entry_id)
+        if current_entry is None:
+            current_entry = find_replacement_entry(before_entries, after_entries, original_entry, meal)
+        if current_entry is None or current_entry["meal"].casefold() != meal.casefold():
+            raise ValueError("The resulting diary row could not be matched to the requested meal")
+        saved_id = current_entry["entry_id"]
+        _, saved_form = get_edit_entry_form(client, saved_id)
+        _confirm_entry_fields(saved_form, saved_id, meal_id,
+                              payload["food_entry[weight_id]"], payload["food_entry[quantity]"])
+    except Exception as exc:
+        raise RuntimeError("Could not confirm the edited food in the requested meal. Check your diary before retrying.") from exc
 
     logger.info(
         "Successfully updated food entry %s for %s (current entry id: %s)",
@@ -2475,8 +2424,8 @@ async def mfp_add_food_to_diary(params: AddFoodToDiaryInput) -> str:
     """
     Add a food item to your MyFitnessPal food diary for a specific date and meal.
 
-    This tool adds a food entry to your diary. You can search for foods using
-    mfp_search_food to find the food ID (mfp_id) needed for this tool.
+    Use mfp_search_food to find the food ID. The tool checks the saved entry in the
+    requested meal. If confirmation fails after a write, check the diary before retrying.
 
     Args:
         params: AddFoodToDiaryInput containing:
@@ -2519,7 +2468,7 @@ async def mfp_add_food_to_diary(params: AddFoodToDiaryInput) -> str:
         )
 
     except Exception as e:
-        return f"Error adding food to diary: {str(e)}"
+        raise RuntimeError(f"Error adding food to diary: {e}") from e
 
 
 # Serving-size unit labels MFP can convert to grams, and their grams-per-unit.
@@ -2823,7 +2772,7 @@ async def mfp_update_food_entry(params: UpdateFoodEntryInput) -> str:
     """
     try:
         if params.meal is None and params.quantity is None and params.unit is None and params.weight_id is None:
-            return "Error updating food entry: provide at least one of meal, quantity, unit, or weight_id."
+            raise ValueError("Provide at least one of meal, quantity, unit, or weight_id.")
 
         client = get_mfp_client()
         target_date = parse_date(params.date)
@@ -2855,7 +2804,7 @@ async def mfp_update_food_entry(params: UpdateFoodEntryInput) -> str:
             indent=2,
         )
     except Exception as e:
-        return f"Error updating food entry: {str(e)}"
+        raise RuntimeError(f"Error updating food entry: {e}") from e
 
 
 @mcp.tool(
