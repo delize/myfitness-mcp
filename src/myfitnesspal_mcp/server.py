@@ -30,12 +30,13 @@ from typing import Any, Dict, List, Optional, Tuple
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from . import cookie_loader
 from .jwt_auth import JWTAuthConfig, JWTAuthMiddleware, JWTVerifier
+from .goal_updates import WEEKDAYS, update_week
 from .oauth_provider import SinglePasscodeOAuthProvider
 
 # Configure logging to stderr (required for stdio transport)
@@ -616,11 +617,14 @@ class GetGoalsInput(BaseModel):
 class SetGoalsInput(BaseModel):
     """Input model for setting nutrition goals."""
 
-    model_config = ConfigDict(str_strip_whitespace=True)
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
     calories: Optional[int] = Field(
         default=None,
-        description="Daily calorie goal (e.g., 2000)",
+        description=(
+            "Daily energy goal in kcal (e.g., 2000). Passed on its own, carbs/protein/fat "
+            "are rescaled proportionally to keep the macro split."
+        ),
         ge=500,
         le=10000,
     )
@@ -642,6 +646,32 @@ class SetGoalsInput(BaseModel):
         ge=0,
         le=500,
     )
+    day: str | None = Field(
+        default=None,
+        description=(
+            "Weekday to update (e.g. 'monday'), for Premium accounts that set "
+            "different goals per day. Omit to apply the supplied values to every day of "
+            "the week (and the default). Micronutrients and the untouched days are "
+            "kept. Returns an error if MyFitnessPal does not keep the per-day value."
+        ),
+    )
+
+    @field_validator("calories", "protein", "carbohydrates", "fat", mode="before")
+    @classmethod
+    def _numeric_target(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("Nutrition targets must be numeric amounts")  # noqa: TRY004 - Pydantic wraps ValueError
+        return value
+
+    @field_validator("day")
+    @classmethod
+    def _normalize_day(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        day = v.strip().lower()
+        if day not in WEEKDAYS:
+            raise ValueError(f"day must be one of {', '.join(WEEKDAYS)} (got {v!r})")
+        return day
 
 
 class GetWaterInput(BaseModel):
@@ -2175,6 +2205,17 @@ async def mfp_get_goals(params: GetGoalsInput) -> str:
         return f"Error getting goals: {str(e)}"
 
 
+def set_nutrient_goals(day: str | None, overrides: dict[str, int]) -> None:
+    client = get_mfp_client()
+    update_week(
+        client,
+        f"{MFP_API_BASE}/v2/nutrient-goals",
+        _mfp_api_headers(client, json_body=True),
+        day,
+        overrides,
+    )
+
+
 @mcp.tool(
     name="mfp_set_goals",
     annotations={
@@ -2189,57 +2230,34 @@ async def mfp_set_goals(params: SetGoalsInput) -> str:
     """
     Update daily nutrition goals (calories, protein, carbs, fat).
 
-    Sets new daily targets for the specified nutrients. Only updates the
-    values that are provided; others remain unchanged.
-
-    Args:
-        params: SetGoalsInput containing:
-            - calories (int, optional): Daily calorie goal
-            - protein (int, optional): Daily protein goal in grams
-            - carbohydrates (int, optional): Daily carb goal in grams
-            - fat (int, optional): Daily fat goal in grams
-
-    Returns:
-        str: Confirmation message with updated goals
+    Supply a weekday to change that day's targets, or omit it to update the
+    default and every day. Energy input is kcal. When only energy is supplied,
+    each affected day's macro targets scale in proportion to its energy change.
+    Explicit macro values are grams, including zero. Per-meal goals and other
+    settings are carried forward. A fresh read verifies the saved week.
+    Weekday-specific targets may require Premium.
     """
     try:
-        # Check that at least one goal is provided
-        if not any(
-            [params.calories, params.protein, params.carbohydrates, params.fat]
-        ):
-            return "Error: Please provide at least one goal to update (calories, protein, carbohydrates, or fat)"
+        overrides = params.model_dump(exclude={"day"}, exclude_none=True)
+        if not overrides:
+            raise ValueError(
+                "Please provide at least one goal to update (calories, protein, carbohydrates, or fat)"
+            )
 
-        client = get_mfp_client()
-
-        # Build kwargs for set_new_goal
-        kwargs = {}
-        if params.calories:
-            kwargs["energy"] = params.calories
-        if params.protein:
-            kwargs["protein"] = params.protein
-        if params.carbohydrates:
-            kwargs["carbohydrates"] = params.carbohydrates
-        if params.fat:
-            kwargs["fat"] = params.fat
-
-        client.set_new_goal(**kwargs)
+        await asyncio.to_thread(set_nutrient_goals, day=params.day, overrides=overrides)
 
         return json.dumps(
             {
                 "success": True,
                 "message": "Successfully updated nutrition goals",
-                "updated_goals": {
-                    "calories": params.calories,
-                    "protein": params.protein,
-                    "carbohydrates": params.carbohydrates,
-                    "fat": params.fat,
-                },
+                "scope": params.day or "whole_week",
+                "updated_goals": params.model_dump(exclude={"day"}),
             },
             indent=2,
         )
 
     except Exception as e:
-        return f"Error setting goals: {str(e)}"
+        raise RuntimeError(f"Error setting goals: {e}") from e
 
 
 @mcp.tool(
